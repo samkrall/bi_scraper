@@ -15,6 +15,7 @@ from bi_scraper import (
     parse_visuals,
     parse_pages,
     parse_expressions,
+    describe_m_query,
 )
 
 st.set_page_config(page_title="BI Scraper", layout="wide")
@@ -37,8 +38,11 @@ def load_pbit(file_bytes: bytes):
     finally:
         os.unlink(tmp.name)
 
+    sources = parse_sources(dms)
+    sources["Description"] = sources["Query"].apply(describe_m_query)
+
     return {
-        "Sources": parse_sources(dms),
+        "Sources": sources,
         "Relationships": parse_relationships(dms),
         "Columns": parse_columns(dms),
         "Measures": parse_measures(dms),

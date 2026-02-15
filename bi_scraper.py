@@ -1,3 +1,4 @@
+import re
 import sys
 import os
 import json
@@ -138,6 +139,317 @@ def parse_expressions(dms):
         expression = _join_expression(expression_raw)
         rows.append([name, expression])
     return pd.DataFrame(rows, columns=['Name', 'Expression'])
+
+
+# --- M code step translators ---
+# Maps M function names to a callable(step_name, args_text) -> English string.
+
+def _extract_source_description(args: str) -> str:
+    """Describe a data source from the first step."""
+    if 'Folder.Files' in args:
+        m = re.search(r'Folder\.Files\(([^)]*)\)', args)
+        path = m.group(1).strip('"\'') if m else '?'
+        return f"Load files from folder: {path}"
+    if 'Excel.Workbook' in args:
+        m = re.search(r'File\.Contents\("([^"]*)"\)', args)
+        path = m.group(1) if m else '?'
+        return f"Load Excel workbook: {path}"
+    if 'Csv.Document' in args:
+        m = re.search(r'File\.Contents\("([^"]*)"\)', args)
+        path = m.group(1) if m else '?'
+        return f"Load CSV file: {path}"
+    if 'Sql.Database' in args:
+        m = re.search(r'Sql\.Database\("([^"]*)"', args)
+        server = m.group(1) if m else '?'
+        return f"Connect to SQL Server: {server}"
+    if 'Web.Contents' in args:
+        m = re.search(r'Web\.Contents\("([^"]*)"', args)
+        url = m.group(1) if m else '?'
+        return f"Fetch data from web: {url}"
+    if 'OData.Feed' in args:
+        m = re.search(r'OData\.Feed\("([^"]*)"', args)
+        url = m.group(1) if m else '?'
+        return f"Connect to OData feed: {url}"
+    if 'SharePoint' in args:
+        return "Connect to SharePoint"
+    if 'Table.FromRows' in args:
+        return "Create table from inline data"
+    if 'Json.Document' in args:
+        return "Parse JSON data"
+    return f"Load data source"
+
+
+def _extract_columns_list(args: str) -> str:
+    """Pull column names from braces like {"Col1", "Col2"}."""
+    m = re.search(r'\{([^}]+)\}', args)
+    if m:
+        cols = re.findall(r'"([^"]*)"', m.group(1))
+        if cols:
+            return ', '.join(cols)
+    return '?'
+
+
+def _describe_step(step_name: str, expression: str) -> str:
+    """Translate a single M code step into English."""
+    expr = expression.strip()
+
+    # Table.RemoveColumns
+    if 'Table.RemoveColumns' in expr:
+        cols = _extract_columns_list(expr)
+        return f"Remove columns: {cols}"
+
+    # Table.SelectColumns
+    if 'Table.SelectColumns' in expr:
+        cols = _extract_columns_list(expr)
+        return f"Keep only columns: {cols}"
+
+    # Table.SelectRows
+    if 'Table.SelectRows' in expr:
+        m = re.search(r'each\s+(.+)\)', expr)
+        condition = m.group(1).strip().rstrip(')') if m else '?'
+        return f"Filter rows where {condition}"
+
+    # Table.AddColumn
+    if 'Table.AddColumn' in expr:
+        m = re.search(r'Table\.AddColumn\([^,]+,\s*"([^"]*)"', expr)
+        col = m.group(1) if m else '?'
+        return f'Add calculated column: "{col}"'
+
+    # Table.RenameColumns
+    if 'Table.RenameColumns' in expr:
+        pairs = re.findall(r'\{"([^"]*)",\s*"([^"]*)"\}', expr)
+        if pairs:
+            renames = ', '.join(f'{old} -> {new}' for old, new in pairs)
+            return f"Rename columns: {renames}"
+        return "Rename columns"
+
+    # Table.TransformColumnTypes / Changed Type
+    if 'Table.TransformColumnTypes' in expr:
+        type_pairs = re.findall(r'\{"([^"]*)",\s*([\w.]+)', expr)
+        if type_pairs:
+            types = ', '.join(f'{col} ({typ})' for col, typ in type_pairs)
+            return f"Set column types: {types}"
+        return "Set column data types"
+
+    # Table.TransformColumns (e.g. multiply)
+    if 'Table.TransformColumns' in expr:
+        # Pattern: Table.TransformColumns(prev, {{"ColName", each expr, type}})
+        m = re.search(r'\{\{"([^"]*)".*?each\s+(.+?)(,\s*type|\}\})', expr)
+        if m:
+            return f'Transform column "{m.group(1)}": {m.group(2).strip()}'
+        return "Transform column values"
+
+    # Table.Pivot
+    if 'Table.Pivot' in expr:
+        # The pivoted column name and value column are the 2nd and 3rd quoted strings
+        # Pattern: Table.Pivot(prev, List.Distinct(prev[Col]), "PivotCol", "ValueCol", ...)
+        strings = re.findall(r'"([^"]*)"', expr)
+        if len(strings) >= 2:
+            return f'Pivot column "{strings[-2]}" with values from "{strings[-1]}"'
+        return "Pivot table"
+
+    # Table.Unpivot
+    if 'Table.Unpivot' in expr or 'Table.UnpivotOtherColumns' in expr:
+        return "Unpivot columns into rows"
+
+    # Table.ReplaceValue
+    if 'Table.ReplaceValue' in expr:
+        cols = re.findall(r'\{"([^"]*)"\}', expr)
+        col_str = f' in column "{cols[0]}"' if cols else ''
+        # Parse args: Table.ReplaceValue(prev_step, old, new, replacer, {cols})
+        # Skip everything up to the first comma (the prev step reference)
+        after_first = re.search(r'Table\.ReplaceValue\([^,]+,\s*(.*)', expr, re.DOTALL)
+        if after_first:
+            rest = after_first.group(1)
+            # Check for null as old value
+            if rest.startswith('null'):
+                # null,new_val,...
+                m2 = re.match(r'null\s*,\s*("?)([^,]*?)\1\s*,', rest)
+                new_val = m2.group(2) if m2 else '0'
+                return f'Replace null with {new_val}{col_str}'
+            # "old","new",...
+            strings_in_rest = re.findall(r'"([^"]*)"', rest)
+            if len(strings_in_rest) >= 2:
+                return f'Replace "{strings_in_rest[0]}" with "{strings_in_rest[1]}"{col_str}'
+        return f"Replace values{col_str}"
+
+    # Table.ExpandTableColumn
+    if 'Table.ExpandTableColumn' in expr:
+        # Second arg is the column name to expand
+        m = re.search(r'Table\.ExpandTableColumn\([^,]+,\s*"([^"]*)"', expr)
+        col = m.group(1) if m else '?'
+        expanded = re.findall(r'\{"([^"]*)"', expr)
+        if expanded:
+            return f'Expand column "{col}": {", ".join(expanded)}'
+        return f'Expand nested table column: "{col}"'
+
+    # Table.NestedJoin / Table.Join
+    if 'Table.NestedJoin' in expr:
+        join_kind = 'left outer'
+        if 'JoinKind.Inner' in expr:
+            join_kind = 'inner'
+        elif 'JoinKind.RightOuter' in expr:
+            join_kind = 'right outer'
+        elif 'JoinKind.FullOuter' in expr:
+            join_kind = 'full outer'
+        elif 'JoinKind.LeftAnti' in expr:
+            join_kind = 'left anti'
+        elif 'JoinKind.RightAnti' in expr:
+            join_kind = 'right anti'
+        return f"Merge/join tables ({join_kind})"
+
+    # Table.Group
+    if 'Table.Group' in expr:
+        return "Group rows and aggregate"
+
+    # Table.Sort
+    if 'Table.Sort' in expr:
+        return "Sort rows"
+
+    # Table.ReorderColumns
+    if 'Table.ReorderColumns' in expr:
+        return "Reorder columns"
+
+    # Table.PromoteHeaders
+    if 'Table.PromoteHeaders' in expr:
+        return "Promote first row to column headers"
+
+    # Table.Skip / Table.FirstN
+    if 'Table.Skip' in expr:
+        return "Skip rows from top"
+    if 'Table.FirstN' in expr:
+        return "Keep first N rows"
+
+    # Table.Distinct
+    if 'Table.Distinct' in expr:
+        return "Remove duplicate rows"
+
+    # Table.Combine
+    if 'Table.Combine' in expr:
+        return "Append/combine tables"
+
+    # Table.FillDown / Table.FillUp
+    if 'Table.FillDown' in expr:
+        return "Fill down null values"
+    if 'Table.FillUp' in expr:
+        return "Fill up null values"
+
+    # Table.SplitColumn
+    if 'Table.SplitColumn' in expr:
+        return "Split column"
+
+    # Navigation step like Source{[Item="Sheet1"]}[Data]
+    if re.search(r'\{.*\[.*\].*\}\s*\[Data\]', expr):
+        m = re.search(r'Item="([^"]*)"', expr)
+        if m:
+            return f'Navigate to sheet/table: "{m.group(1)}"'
+        return "Navigate to data"
+
+    # Source references (first step)
+    if step_name.lower() == 'source' or re.match(r'^Source\b', expr):
+        return _extract_source_description(expr)
+
+    # Fallback: use step name cleaned up
+    clean = step_name.replace('#"', '').replace('"', '').strip()
+    return clean
+
+
+def describe_m_query(m_code: str) -> str:
+    """Translate an M code query into a plain English description of each step."""
+    if not m_code or not m_code.strip():
+        return ''
+
+    code = m_code.strip()
+
+    # Handle non-let expressions (DAX calculated tables, Calendar, etc.)
+    if not code.lower().startswith('let'):
+        if 'CALENDAR' in code.upper() or 'Calendar(' in code:
+            return 'Generate a date calendar table'
+        if 'ADDCOLUMNS' in code.upper():
+            return 'Create a calculated table with additional columns'
+        return 'Computed expression'
+
+    # Parse let...in steps
+    # Extract the body between 'let' and final 'in'
+    m = re.match(r'let\s+(.*)', code, re.DOTALL | re.IGNORECASE)
+    if not m:
+        return 'M query (could not parse steps)'
+
+    body = m.group(1)
+    # Remove trailing 'in <result>' — find the last top-level 'in'
+    # Walk backwards to find 'in' at top level
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    last_in_pos = None
+    for i in range(len(body) - 1, 0, -1):
+        c = body[i]
+        # Count brackets in reverse (so opening = closing when walking back)
+        if c == ')': depth_paren += 1
+        elif c == '(': depth_paren -= 1
+        elif c == ']': depth_bracket += 1
+        elif c == '[': depth_bracket -= 1
+        elif c == '}': depth_brace += 1
+        elif c == '{': depth_brace -= 1
+        if depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            if body[i:i+2] == 'in' and (i == 0 or not body[i-1].isalnum()):
+                if i + 2 >= len(body) or not body[i+2].isalnum():
+                    last_in_pos = i
+                    break
+    if last_in_pos:
+        body = body[:last_in_pos]
+
+    # Split into steps by finding top-level commas
+    # Each step is:  #"Name" = expr  or  Name = expr
+    steps = []
+    # First, split body on top-level commas
+    parts = []
+    current = []
+    depth_p = 0
+    depth_b = 0
+    depth_br = 0
+    in_string = False
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == '"' and not in_string:
+            in_string = True
+        elif c == '"' and in_string:
+            in_string = False
+        elif not in_string:
+            if c == '(': depth_p += 1
+            elif c == ')': depth_p -= 1
+            elif c == '[': depth_b += 1
+            elif c == ']': depth_b -= 1
+            elif c == '{': depth_br += 1
+            elif c == '}': depth_br -= 1
+            elif c == ',' and depth_p == 0 and depth_b == 0 and depth_br == 0:
+                parts.append(''.join(current).strip())
+                current = []
+                i += 1
+                continue
+        current.append(c)
+        i += 1
+    if current:
+        parts.append(''.join(current).strip())
+
+    for part in parts:
+        # Match step name = expression
+        sm = re.match(r'\s*(#"[^"]*"|\b[A-Za-z_]\w*)\s*=\s*(.*)', part, re.DOTALL)
+        if sm:
+            name = sm.group(1).replace('#"', '').replace('"', '')
+            expr_text = sm.group(2).strip()
+            steps.append((name, expr_text))
+
+    if not steps:
+        return 'M query (no steps found)'
+
+    descriptions = []
+    for i, (name, expr) in enumerate(steps):
+        desc = _describe_step(name, expr)
+        descriptions.append(f"{i + 1}. {desc}")
+
+    return '\n'.join(descriptions)
 
 
 def main():

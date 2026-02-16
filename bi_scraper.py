@@ -452,6 +452,127 @@ def describe_m_query(m_code: str) -> str:
     return '\n'.join(descriptions)
 
 
+def _extract_filter_column_refs(obj):
+    """Recursively walk a nested dict/list looking for Power BI Column and
+    Measure JSON nodes (containing Expression.SourceRef.Entity + Property)
+    and return a set of 'Table.Column' strings."""
+    refs = set()
+    if isinstance(obj, dict):
+        # Check for Column node: {"Expression": {"SourceRef": {"Entity": "Table"}}, "Property": "Col"}
+        if 'Property' in obj and 'Expression' in obj:
+            expr = obj['Expression']
+            source_ref = None
+            if isinstance(expr, dict):
+                source_ref = expr.get('SourceRef', expr.get('Column', {}).get('Expression', {}).get('SourceRef'))
+                # Also handle Measure nodes
+                if source_ref is None and 'Measure' in expr:
+                    measure = expr['Measure']
+                    if isinstance(measure, dict) and 'Expression' in measure and 'Property' in measure:
+                        inner_ref = measure['Expression'].get('SourceRef')
+                        if inner_ref and 'Entity' in inner_ref:
+                            refs.add(f"{inner_ref['Entity']}.{measure['Property']}")
+            if source_ref and isinstance(source_ref, dict) and 'Entity' in source_ref:
+                refs.add(f"{source_ref['Entity']}.{obj['Property']}")
+        # Check for direct Column or Measure references
+        for key in ('Column', 'Measure'):
+            node = obj.get(key)
+            if isinstance(node, dict) and 'Expression' in node and 'Property' in node:
+                sr = node['Expression'].get('SourceRef')
+                if sr and isinstance(sr, dict) and 'Entity' in sr:
+                    refs.add(f"{sr['Entity']}.{node['Property']}")
+        # Recurse into all values
+        for v in obj.values():
+            refs |= _extract_filter_column_refs(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            refs |= _extract_filter_column_refs(item)
+    return refs
+
+
+def _parse_dax_refs_standalone(expression):
+    """Extract Table[Field] references from a DAX expression without needing
+    runtime context. Returns a list of 'Table.Field' strings."""
+    if not expression:
+        return []
+    refs = []
+    for m in re.finditer(r"(?:'([^']+)'|(\b\w+))\[([^\]]+)\]", expression):
+        tbl = m.group(1) or m.group(2)
+        field = m.group(3)
+        refs.append(f"{tbl}.{field}")
+    return list(dict.fromkeys(refs))
+
+
+def parse_visual_filters(layout):
+    """Extract column refs from each visual container's filters JSON string.
+    Returns DataFrame ['Page', 'Visual', 'Table.Column']."""
+    rows = []
+    for page in layout.get('sections', []):
+        page_name = page.get('displayName', '')
+        for container in page.get('visualContainers', []):
+            config = json.loads(container.get('config', '{}'))
+            visual_type = config.get('singleVisual', {}).get('visualType', '')
+            filters_str = container.get('filters', '[]')
+            try:
+                filters = json.loads(filters_str) if isinstance(filters_str, str) else filters_str
+            except (json.JSONDecodeError, TypeError):
+                continue
+            refs = _extract_filter_column_refs(filters)
+            for ref in refs:
+                rows.append([page_name, visual_type, ref])
+    return pd.DataFrame(rows, columns=['Page', 'Visual', 'Table.Column'])
+
+
+def parse_page_filters(layout):
+    """Extract column refs from each page section's filters JSON string.
+    Returns DataFrame ['Page', 'Table.Column']."""
+    rows = []
+    for page in layout.get('sections', []):
+        page_name = page.get('displayName', '')
+        filters_str = page.get('filters', '[]')
+        try:
+            filters = json.loads(filters_str) if isinstance(filters_str, str) else filters_str
+        except (json.JSONDecodeError, TypeError):
+            continue
+        refs = _extract_filter_column_refs(filters)
+        for ref in refs:
+            rows.append([page_name, ref])
+    return pd.DataFrame(rows, columns=['Page', 'Table.Column'])
+
+
+def parse_conditional_formatting(layout):
+    """Extract column/measure refs from singleVisual.objects (formatting rules).
+    Returns DataFrame ['Page', 'Visual', 'Table.Column']."""
+    rows = []
+    for page in layout.get('sections', []):
+        page_name = page.get('displayName', '')
+        for container in page.get('visualContainers', []):
+            config = json.loads(container.get('config', '{}'))
+            single_visual = config.get('singleVisual', {})
+            visual_type = single_visual.get('visualType', '')
+            objects = single_visual.get('objects', {})
+            if not objects:
+                continue
+            refs = _extract_filter_column_refs(objects)
+            for ref in refs:
+                rows.append([page_name, visual_type, ref])
+    return pd.DataFrame(rows, columns=['Page', 'Visual', 'Table.Column'])
+
+
+def parse_rls_roles(dms):
+    """Extract RLS roles from dms['model']['roles'] with their filter expressions.
+    Returns DataFrame ['Role', 'Table', 'FilterExpression']."""
+    rows = []
+    for role in dms['model'].get('roles', []):
+        role_name = role.get('name', '')
+        for perm in role.get('tablePermissions', []):
+            table = perm.get('name', '')
+            filter_expr = perm.get('filterExpression', '')
+            if isinstance(filter_expr, list):
+                filter_expr = '\n'.join(filter_expr)
+            rows.append([role_name, table, filter_expr])
+    return pd.DataFrame(rows, columns=['Role', 'Table', 'FilterExpression'])
+
+
 def main():
     if len(sys.argv) < 2:
         print(f"Usage: python {os.path.basename(__file__)} <path_to.pbit>")
